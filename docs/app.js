@@ -281,10 +281,43 @@ function cleanItems(items) {
     }));
 }
 
-/** Editable list of items. Changing grams rescales that item's calories and macros. */
+/**
+ * Editable list of items. Changing grams rescales that item's calories and macros.
+ * With 2+ items (salads, soups), a "Whole meal" field at the top rescales every item by the same share.
+ */
 function itemsEditor(items) {
   const wrap = h("div");
   const totalsEl = h("div", { class: "totals num" });
+
+  // Multiply every item (grams, calories, macros) by f, so the mix stays the same
+  const scaleAll = (f) => {
+    if (!(f > 0) || Math.abs(f - 1) < 1e-9) return;
+    for (const it of items) {
+      it.grams = (Number(it.grams) || 0) * f;
+      for (const k of NUTRIENTS) it[k] = (Number(it[k]) || 0) * f;
+    }
+    render();
+  };
+
+  // Total grams when the items have weights; a percentage when none do
+  const wholeMeal = () => {
+    const total = sumItems(items).grams;
+    const byGrams = total > 0;
+    const start = byGrams ? r0(total) : 100;
+    const input = h("input", {
+      type: "number", inputmode: "decimal", step: "any", value: start,
+      onchange: (e) => {
+        const v = Number(e.target.value);
+        if (!(v > 0)) { e.target.value = start; return; }
+        scaleAll(byGrams ? v / total : v / 100);
+      },
+    });
+    return h("div", { class: "item whole" },
+      h("div", { class: "whole-row" },
+        h("label", {}, byGrams ? "Whole meal, grams" : "Whole meal, % of items below"),
+        input),
+      h("div", { class: "small muted" }, "Changes every item below by the same share. You can still change or remove single items."));
+  };
 
   const updateTotals = () => {
     const t = sumItems(items);
@@ -298,7 +331,8 @@ function itemsEditor(items) {
     });
 
   const render = () => {
-    fill(wrap, 
+    fill(wrap,
+      items.length > 1 ? wholeMeal() : null,
       ...items.map((it, i) => {
         const grams = h("input", {
           type: "number", inputmode: "decimal", step: "any", value: it.grams ? r1(it.grams) : "",

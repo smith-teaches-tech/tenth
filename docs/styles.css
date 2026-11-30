@@ -223,6 +223,10 @@ details summary { padding: 6px 0; cursor: pointer; }
 .item-nums label { margin: 0 0 2px; font-size: 11px; text-align: center; }
 .item-nums input { padding: 8px 4px; text-align: center; }
 .totals { font-weight: 700; padding: 8px 2px; }
+.item.whole { border: 1px solid var(--line); }
+.whole-row { display: flex; align-items: center; gap: 10px; }
+.whole-row label { flex: 1; margin: 0; font-weight: 600; }
+.whole-row input { width: 110px; flex: none; text-align: center; }
 
 /* Messages */
 .warn { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); border-radius: 12px; padding: 10px 12px; font-size: 14px; }
