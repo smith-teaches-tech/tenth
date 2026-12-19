@@ -139,7 +139,11 @@ Return JSON only, in exactly this shape:
  "device":string|null}`;
 
 const REVIEW_PROMPT = `You are a sports nutrition coach reviewing food and training logs
-for someone cutting toward a body fat target while keeping muscle.
+for someone working toward the goal in their profile.
+The profile's "goal" is lose (cutting toward target_bf_pct while keeping muscle), maintain (holding weight),
+or gain (adding weight toward target_weight_kg, mostly as muscle, at gain_rate_pct of bodyweight a week).
+Fit every point to that goal. When gaining, eating too little is the usual problem: check total calories and
+protein are reached, protein is spread across meals, and carbs support training.
 
 You get JSON with: the period (one day or a week), profile, daily targets, each day's food entries
 (with ingredient breakdowns where known), workouts, steps and weigh-ins.
@@ -161,11 +165,16 @@ Return JSON only, in exactly this shape:
  "recommendations":[{"title":string,"detail":string}]}  // 2 to 4, most important first`;
 
 const TARGETS_PROMPT = `You are a sports nutrition coach fine-tuning tomorrow's macro targets for someone
-cutting toward a body fat target while keeping muscle.
+working toward the goal in their profile.
+The profile's "goal" is lose (cutting toward target_bf_pct while keeping muscle), maintain (holding weight),
+or gain (adding weight toward target_weight_kg, mostly as muscle, at gain_rate_pct of bodyweight a week).
+Fit every point to that goal. When gaining, eating too little is the usual problem: check total calories and
+protein are reached, protein is spread across meals, and carbs support training.
 
 You get JSON with: the math target for the day (calories from the weight-trend model, protein and fat per kg,
 carbs as the remainder), the last 7 days of what was actually eaten against each day's target, recent workouts
 (including today's, whose burn is already eaten back in the math target), steps, weight trend and profile.
+In the math target, goal_adjustment_kcal is negative for a deficit (losing) and positive for a surplus (gaining).
 
 Adjust the split, not the strategy:
 - Keep calories close to the math target (within a few percent). Only move them for a clear reason in the data.
@@ -508,7 +517,7 @@ Deno.serve(async (req) => {
         const start = new Date(Date.parse(today + "T00:00:00Z") - 6 * 86_400_000).toISOString().slice(0, 10);
         const [target, prof, weight, foods, targets, works, steps] = await Promise.all([
           supabase.from("daily_targets").select("*").eq("for_date", forDate).maybeSingle(),
-          supabase.from("profile").select("sex, birth_date, height_cm, target_bf_pct, protein_g_per_kg, fat_g_per_kg").maybeSingle(),
+          supabase.from("profile").select("sex, birth_date, height_cm, goal, target_bf_pct, target_weight_kg, gain_rate_pct, loss_rate_pct, protein_g_per_kg, fat_g_per_kg").maybeSingle(),
           supabase.from("body_metrics").select("measured_on, weight_kg, body_fat_pct").lte("measured_on", today).order("measured_on", { ascending: false }).limit(14),
           supabase.from("food_logs").select("eaten_on, kcal, protein_g, carbs_g, fat_g").eq("status", "eaten").gte("eaten_on", start).lte("eaten_on", today),
           supabase.from("daily_targets").select("for_date, kcal, protein_g, carbs_g, fat_g").gte("for_date", start).lte("for_date", today),
@@ -535,7 +544,7 @@ Deno.serve(async (req) => {
         const input = {
           for_date: forDate,
           math_target: { kcal: math.kcal, protein_g: math.protein_g, carbs_g: math.carbs_g, fat_g: math.fat_g,
-            everyday_burn: math.neat_kcal, workout_eaten_back: math.exercise_kcal, deficit: math.deficit_kcal },
+            everyday_burn: math.neat_kcal, workout_eaten_back: math.exercise_kcal, goal_adjustment_kcal: -math.deficit_kcal },
           profile: prof.data, weight_kg: kg, weigh_ins: weight.data, last_7_days: days,
           workouts: works.data, steps: steps.data,
         };
@@ -575,7 +584,7 @@ Deno.serve(async (req) => {
         const days = Math.min(14, Math.max(1, Math.round(Number(body.days) || 7)));
         const start = new Date(Date.parse(today + "T00:00:00Z") - (days - 1) * 86_400_000).toISOString().slice(0, 10);
         const [prof, foods, targets, works, steps, weights] = await Promise.all([
-          supabase.from("profile").select("sex, birth_date, height_cm, target_bf_pct, protein_g_per_kg").maybeSingle(),
+          supabase.from("profile").select("sex, birth_date, height_cm, goal, target_bf_pct, target_weight_kg, gain_rate_pct, loss_rate_pct, protein_g_per_kg").maybeSingle(),
           supabase.from("food_logs").select("eaten_on, meal, description, grams, kcal, protein_g, carbs_g, fat_g, fiber_g, items, status")
             .in("status", days === 1 ? ["eaten", "planned"] : ["eaten"]).gte("eaten_on", start).lte("eaten_on", today).order("eaten_on").order("eaten_at"),
           supabase.from("daily_targets").select("for_date, kcal, protein_g, carbs_g, fat_g").gte("for_date", start).lte("for_date", today),

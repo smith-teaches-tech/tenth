@@ -1,4 +1,25 @@
-# Tenth: where things stand (12 Nov 2026, 11:30)
+# Tenth: where things stand (19 Dec 2026)
+
+## 19 Dec: goal modes (lose, maintain, gain) and a second user (written, tested; needs Michael)
+
+Order: `supabase db push` → `supabase functions deploy plan` → `supabase functions deploy ai` → `supabase functions deploy coach` → commit and push `docs/`. Checked live on 19 Dec: migrations through `20261112080000` applied, `plan` version 9, one auth user, one profile (male, 10%), so the new check passes.
+
+- Why: Michael's daughter Alyssa (18) will use Tenth and may want to gain weight. Michael adds her login in the dashboard (Authentication → Users → Add user); sign-ups stay off. Every table already filters by `auth.uid()` and band sync tokens are per user, so no data mixes.
+- `20261219100000_goal_modes.sql`: `profile.goal` ('lose' default, 'maintain', 'gain'), `gain_rate_pct` (default 0.25, 0.10 to 0.50), `target_weight_kg` (30 to 250, nullable), and check `profile_female_bf_floor`: a woman's `target_bf_pct` must be 18 or more (essential fat for women is about 10 to 13%). Tested on local Postgres: existing male row stays 'lose' at 10%; female default 10 and 17 refused; bad goal and pace refused.
+- `plan/index.ts`: lose unchanged (old and new `makePlan` give identical output in 4 scenarios). Maintain eats at burn. Gain adds weight × gain rate × 7700 / 7, capped at 15% of the day's burn, with `gainTimeline` to the target weight; maintenance at the target; a note asks for a target weight if blank. `deficit_kcal` is stored negative for a surplus (the column has no check). Output adds `goal`; `timeline.goal` is 'lose' or 'gain'; a gain timeline has `kg_to_gain` instead of `kg_to_lose`. Adaptive burn already used the signed weight trend, so it corrects a bulk too.
+- `ai/index.ts` (review, targets) and `coach/index.ts`: prompts follow the profile's goal instead of "cutting toward a body fat target"; profile selects add goal, target weight and paces; the targets input sends `goal_adjustment_kcal` (= −deficit, positive for a surplus). `deno check` passes for plan and ai; coach has the same 2 type errors it had before (line 417, untouched).
+- `docs/app.js`: Settings Goal picker (Lose fat / Maintain / Gain weight (build)); goal fields swap (body fat % and loss pace, or target weight and gain pace). Switching sex to Female bumps a goal under 18% to 22% with a toast; saving refuses under 18% for women, and paces outside 0.25 to 1.0 (lose) or 0.1 to 0.5 (gain). Plan sheet shows "+ Surplus (to gain)" and the target-weight timeline. Today strip and Progress → Goal have weight-based layouts for gain (target weight, bar from first weigh-in, planned path up, "Faster than planned" at 1.6× pace since that is mostly fat) and maintain ("Holding steady" within 0.15 kg/week). The "This week" card is shared by both layouts. Settings shows "Signed in as" and a Change password field (`sb.auth.updateUser`, 8+ characters). Sign-out clears the cached goal. `docs/sw.js`: `tenth-shell-v16`.
+- Tested with Playwright at 390 px and a fake backend fed real `makePlan` output: gain, maintain and lose screens, saving rules, password. Michael's lose-mode Today, Progress and plan sheet are pixel-identical to the old app. Bug found in testing and fixed: lose `goalInfo` lacked `mode`, which sent lose to the weight layout.
+- Alyssa's first sign-in: open the Pages URL, sign in with the password Michael set, change it in Settings, fill in the profile (Female, goal, target weight), weigh in. Formula until 14 logged days and 8 weigh-ins.
+- Drift found: the Mac's `STATUS.md` was the 12 Nov version; the 30 Nov notes were only in the Project copy. Both now carry this file.
+- Project copies updated this time: `STATUS.md`, `plan/index.ts`, `docs/sw.js`, the new migration. NOT updated: `docs/app.js`, `ai/index.ts`, `coach/index.ts` (the Mac copies are the source of truth).
+
+## 30 Nov, 07:10: "Whole meal" field rescales every item at once (written, tested; needs Michael to commit and push `docs/`)
+
+- Why: for salads and soups the AI breaks the meal into many items, and changing the overall amount meant editing every item's grams. Michael still wants to change or remove single items (less feta, no feta).
+- `docs/app.js` `itemsEditor`: with 2+ items, a "Whole meal, grams" field sits above the items, showing the sum of item grams. Typing a new total multiplies every item's grams, kcal, protein, carbs, fat and fiber by new/old, so items without grams (e.g. cooking oil) scale too. If no item has grams, it becomes "Whole meal, % of items below" (100 = as is; resets to 100 after each change). Zero or blank is ignored. Single-item foods show no field. Applies wherever `itemsEditor` is used: Check and log, Edit entry, Log again, Edit saved meal.
+- `docs/styles.css`: `.item.whole`, `.whole-row`. `docs/sw.js`: `tenth-shell-v15`.
+- Also on 30 Nov: Michael asked to backfill unlogged chocolate (Choco Lake Diamond Twist, 11 g, ~50 kcal each: 3/day 23-27 Nov, 7/day 28-29 Nov). The `supabase_hobby` connector is read-only, so Claude gave him an INSERT for the SQL editor; whether he ran it is unconfirmed (check `food_logs` for "Diamond Twist").
 
 ## 12 Nov, 11:30: planned food shaded on the ring and macro bars (written, tested; needs Michael to commit and push `docs/`)
 
@@ -75,9 +96,9 @@ Applied (checked live on 6 Nov).
 
 ## What it is
 
-Michael's phone app (Android, installed as a PWA from Chrome) for getting to 10% body fat.
-- App: plain HTML/CSS/ES-module JS in `docs/`, served by GitHub Pages (repo smith-teaches-tech, `/docs` folder). supabase-js from the jsdelivr CDN. Service worker cache `tenth-shell-v10` (bump when the shell changes).
-- Backend: free Supabase project `vmuebcyjdtdxmlyqrfox`. Publishable key in `docs/config.js`. The `supabase_hobby` connector reads this project (read-only, added 6 Nov). The older `Supabase` connector only reaches the PaperTrail org. Writes and deploys stay with Michael's CLI.
+Michael's phone app (Android, installed as a PWA from Chrome) for getting to 10% body fat. From 19 Dec also used by his daughter Alyssa (goal modes: lose, maintain, gain).
+- App: plain HTML/CSS/ES-module JS in `docs/`, served by GitHub Pages (repo smith-teaches-tech, `/docs` folder). supabase-js from the jsdelivr CDN. Service worker cache `tenth-shell-v16` (bump when the shell changes).
+- Backend: free Supabase project `vmuebcyjdtdxmlyqrfox`. Publishable key in `docs/config.js`. The `supabase_hobby` connector reads this project (read-only, added 6 Nov; INSERT refused on 30 Nov). The older `Supabase` connector only reaches the PaperTrail org. Writes and deploys stay with Michael's CLI or the dashboard SQL editor.
 - AI: Claude API primary (`claude-sonnet-5-5`, `claude-haiku-5-5`); Gemini free tier backup. Keys are Supabase secrets only.
 - Code on the Mac at `/Users/michaelsmith/Documents/tenth`.
 
@@ -93,12 +114,12 @@ Michael's phone app (Android, installed as a PWA from Chrome) for getting to 10%
 
 | Piece | Path | What it does |
 |---|---|---|
-| App | `docs/app.js` (about 2,580 lines), `index.html`, `styles.css`, `sw.js`, `manifest.webmanifest` | Tabs: Today, Food, Progress, Coach; Settings from the top-right icon; + button |
+| App | `docs/app.js` (about 2,790 lines), `index.html`, `styles.css`, `sw.js`, `manifest.webmanifest` | Tabs: Today, Food, Progress, Coach; Settings from the top-right icon; + button |
 | ai function | `supabase/functions/ai/index.ts` | food_photo, food_text, revise, label, workout (Mi Fitness screenshot), targets (AI fine-tune within 8%), review |
-| plan function | `supabase/functions/plan/index.ts` | Mifflin-St Jeor × Daily movement, adaptive burn from weight trend, missed-meal fill-in, steps adjustment, `workout_eat_back_pct`, deficit capped at 25% of burn, macros |
+| plan function | `supabase/functions/plan/index.ts` | Mifflin-St Jeor × Daily movement, adaptive burn from weight trend, missed-meal fill-in, steps adjustment, `workout_eat_back_pct`, goal lose (deficit capped at 25% of burn) / maintain / gain (surplus capped at 15%), macros |
 | coach function | `supabase/functions/coach/index.ts` | Chat with tiered memory; asks before saving a note |
 | hc function | `supabase/functions/hc/index.ts` | HC Webhook POSTs → `hc_ingest` |
-| Migrations | `supabase/migrations/` | through `20261103210000_band_scale_eat_back` known applied; `20261104090000_training_goal` unconfirmed; `20261105190000_workout_burn_from_heart_rate` needs push |
+| Migrations | `supabase/migrations/` | through `20261112080000_manual_sleep_hr` applied (checked 19 Dec); `20261219100000_goal_modes` written, not pushed |
 
 ## Band data
 
@@ -112,14 +133,14 @@ Xiaomi Smart Band 10 → Mi Fitness → Health Connect → HC Webhook → `hc` �
 
 ## Open items
 
-- Michael: `supabase db push` → commit and push `docs/`.
+- Michael: deploy the 19 Dec goal modes (order at the top), then add Alyssa in Authentication → Users → Add user.
+- Weigh-in form defaults to the day being viewed and upserts by day, so saving while viewing another day replaces that day's weight. Offered a fix (open on today, or warn); Michael said not to worry about old gaps. Not built.
 - Partial first day drags the step average: the first evening of step data counts in the plan function's average once there are 7 days of logs (`stepDays.length >= 7`), about 9 Nov. Fix: skip partial days. Not fixed.
-- Daily movement (1.35): Michael is hungry and walks about 10,000 steps; 1.40 adds about 85 kcal a day. His call, in Settings.
 - Which other UI suggestions to build.
-- Weight trend over 2 weeks; knobs: Daily movement, Workout kcal %, Eaten back %, 70%/55%.
+- Weight trend: 81.5 kg (1 Nov) → 79.4 (19 Nov), then flat 79.4–80.1 to 30 Nov; 26–30 Nov rise likely water (new circuit 28 Nov, salty meals) plus unlogged chocolate. Knobs: Daily movement, Workout kcal %, Eaten back %, 70%/55%.
 - `mifit` trial: Michael to confirm `~/.mifit` is deleted and `mifit` uninstalled. Exports stay in `~/mifit-export`, outside the repo.
 
 ## Local testing setup (in Claude's workspace, rebuilt as needed)
 
 - Postgres 16 (`pg_ctlcluster 16 main start`), run as user postgres. Needs `anon` and `authenticated` roles and a stub schema.
-- UI: Playwright with `serviceWorkers: 'block'`, serving `docs/`, routing the supabase-js CDN URL to a small in-memory fake.
+- UI: Playwright with `serviceWorkers: 'block'`, serving `docs/`, routing the supabase-js CDN URL to a small in-memory fake. The fake must be one inlined file (a relative import resolves against the CDN URL) and its `then()` must return a promise. Quick alternative used 30 Nov: extract `h`, `fill`, `r0`, `r1`, `sumItems`, `cleanItems`, `itemsEditor` into a static page.

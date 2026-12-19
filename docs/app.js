@@ -1078,10 +1078,11 @@ async function runPlan(btn) {
         line(p.detail?.workout_burn_kcal && p.detail.workout_eat_back_pct < 100
           ? `+ Workouts (${p.detail.workout_eat_back_pct}% of ${p.detail.workout_burn_kcal})` : "+ Workout today", `${p.exercise_kcal}`),
         p.steps_adjust_kcal ? line(p.steps_adjust_kcal > 0 ? "+ Extra steps" : "− Fewer steps than usual", `${Math.abs(p.steps_adjust_kcal)}`) : null,
-        line("− Deficit", `${p.deficit_kcal}`),
+        p.deficit_kcal < 0 ? line("+ Surplus (to gain)", `${-p.deficit_kcal}`) : line("− Deficit", `${p.deficit_kcal}`),
         h("div", { class: "small muted" }, `Method: ${p.method}. Trend ${p.detail.trend_kg_per_week ?? "–"} kg/week.`)),
-      p.timeline ? h("div", { class: "note" },
-        `Goal weight ${p.timeline.goal_weight_kg} kg at ${state.profile?.target_bf_pct ?? 10}% · ${p.timeline.kg_to_lose} kg to go · about ${p.timeline.weeks} weeks (${fmtDay(p.timeline.eta, { day: "numeric", month: "short", year: "numeric" })}).`) : null,
+      p.timeline ? h("div", { class: "note" }, p.timeline.goal === "gain"
+        ? `Target weight ${p.timeline.goal_weight_kg} kg · ${p.timeline.kg_to_gain} kg to go · about ${p.timeline.weeks} weeks (${fmtDay(p.timeline.eta, { day: "numeric", month: "short", year: "numeric" })}).`
+        : `Goal weight ${p.timeline.goal_weight_kg} kg at ${state.profile?.target_bf_pct ?? 10}% · ${p.timeline.kg_to_lose} kg to go · about ${p.timeline.weeks} weeks (${fmtDay(p.timeline.eta, { day: "numeric", month: "short", year: "numeric" })}).`) : null,
       ...p.notes.map((n) => h("div", { class: "note" }, n)),
       h("button", { class: "btn secondary", onclick: (ev) => fineTuneTargets(ev.currentTarget, state.day, forDate) }, "Fine-tune macros with AI"),
     );
@@ -1511,17 +1512,47 @@ const SLOT_TIME = { breakfast: "07:00", lunch: "13:00", snack: "16:00", dinner: 
 async function goalInfo(force = false) {
   const t = today();
   if (!force && state.goal?.day === t) return state.goal;
-  const [p, firstBf] = await Promise.all([
+  const [p, firstBf, firstWeigh] = await Promise.all([
     callFn("plan", { today: t, for_date: addDays(t, 1), save: false }),
     sb.from("body_metrics").select("measured_on, weight_kg, body_fat_pct").not("body_fat_pct", "is", null)
       .order("measured_on").limit(1).maybeSingle().then(must),
+    sb.from("body_metrics").select("measured_on, weight_kg").order("measured_on").limit(1).maybeSingle().then(must),
   ]);
   const prof = state.profile || {};
+  const mode = prof.goal || "lose";
+  if (mode !== "lose") {
+    // Maintain and gain track weight; body fat is shown when there is a reading
+    const weight = p.detail.weight_used_kg;
+    const actual = p.detail.trend_kg_per_week;
+    const info = { day: t, mode, plan: p, weight, bf: p.detail.body_fat_pct_used, lean: p.detail.lean_kg_used, pace: actual };
+    if (firstWeigh) info.start = { day: firstWeigh.measured_on, w: Number(firstWeigh.weight_kg) };
+    if (mode === "gain") {
+      const rate = Number(prof.gain_rate_pct ?? 0.25);
+      info.rate = rate;
+      info.targetWeight = prof.target_weight_kg != null ? Number(prof.target_weight_kg) : null;
+      info.plannedPace = (weight * rate) / 100;
+      if (info.targetWeight && info.start) {
+        const span = info.targetWeight - info.start.w;
+        info.fraction = span > 0 ? Math.max(0, Math.min(1, (weight - info.start.w) / span)) : 1;
+      }
+      // Much faster than planned is mostly fat, so it isn't praised
+      info.status = info.targetWeight && weight >= info.targetWeight ? "Reached"
+        : actual == null ? "Building trend"
+        : actual >= info.plannedPace * 1.6 ? "Faster than planned"
+        : actual >= info.plannedPace * 0.5 ? "On pace"
+        : "Behind plan";
+    } else {
+      info.plannedPace = 0;
+      info.status = actual == null ? "Building trend" : Math.abs(actual) <= 0.15 ? "Holding steady" : actual > 0 ? "Gaining" : "Losing";
+    }
+    state.goal = info;
+    return info;
+  }
   const target = Number(prof.target_bf_pct ?? 10);
   const rate = Number(prof.loss_rate_pct ?? 0.5);
   const weight = p.detail.weight_used_kg;
   const bf = p.detail.body_fat_pct_used;
-  const info = { day: t, plan: p, target, rate, weight, bf, start: firstBf };
+  const info = { day: t, mode, plan: p, target, rate, weight, bf, start: firstBf };
   if (bf != null) {
     // Lean mass comes from the last body fat readings and holds until the next one, so goal weight stays put as weight falls
     const lean = p.detail.lean_kg_used ?? weight * (1 - bf / 100);
@@ -1561,6 +1592,12 @@ function goalBar(info, height = 8) {
   return h("div", { class: "goalbar", style: `height:${height}px` },
     h("span", { class: "goalbar-fill", style: `width:${Math.max(2, (info.fraction ?? 0) * 100)}%` }),
     ...(info.milestones || []).filter((m) => m.pct !== info.target).map((m) => h("i", { class: "goalbar-tick", style: `left:${pos(m.pct)}%` })));
+}
+
+/** Gain goal: share of the way from the first weigh-in to the target weight. */
+function weightBar(info, height = 8) {
+  return h("div", { class: "goalbar", style: `height:${height}px` },
+    h("span", { class: "goalbar-fill", style: `width:${Math.max(2, (info.fraction ?? 0) * 100)}%` }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1875,6 +1912,21 @@ async function renderToday(view) {
 
   // Goal strip, after the rest is on screen
   goalInfo().then((g) => {
+    if (g.mode === "gain") {
+      fill(goalStrip, g.targetWeight
+        ? [h("div", { class: "row small" },
+            h("span", {}, h("b", { class: "num", style: "font-size:15px" }, `${g.weight} kg`), h("span", { class: "muted" }, " now · goal "), h("b", { style: "font-size:15px" }, `${g.targetWeight} kg`)),
+            h("span", { class: "muted" }, `${g.status.toLowerCase()} · `, h("b", { style: "color:var(--text)" }, g.plan.timeline ? fmtDay(g.plan.timeline.eta, { day: "numeric", month: "short" }) : "–"))),
+          weightBar(g)]
+        : h("span", { class: "small" }, "Set a target weight in Settings to track your goal."));
+      return;
+    }
+    if (g.mode === "maintain") {
+      fill(goalStrip, h("div", { class: "row small" },
+        h("span", {}, h("b", { class: "num", style: "font-size:15px" }, `${g.weight} kg`), h("span", { class: "muted" }, " · maintaining")),
+        h("span", { class: "muted" }, g.status.toLowerCase(), g.pace != null ? ` · ${g.pace > 0 ? "+" : ""}${g.pace} kg/wk` : "")));
+      return;
+    }
     if (g.bf == null) {
       fill(goalStrip, h("span", { class: "small" }, "Add waist and neck to a weigh-in to start tracking your body fat goal."));
       return;
@@ -2120,6 +2172,48 @@ function dayBars(days, valueOf, { color, label, unit = "g", targetOf = null, fmt
       s("text", { x: W - P.r, y: H - 3, "text-anchor": "end", "font-size": 9, fill: "var(--muted)" }, "today")));
 }
 
+/** Progress → Goal for the maintain and gain goals: weight first, body fat when there is a reading. */
+function renderWeightGoal(view, head, g, weights, weekCard) {
+  const gain = g.mode === "gain";
+  const eta = gain && g.plan.timeline ? g.plan.timeline.eta : null;
+  // Planned path: from the first weigh-in shown, gaining the planned % each week, up to the target weight
+  let plan = null;
+  if (gain && g.targetWeight && weights.length && weights[0].w < g.targetWeight) {
+    const w0 = weights[0].w, d0 = weights[0].day;
+    const weeks = Math.log(g.targetWeight / w0) / Math.log(1 + g.rate / 100);
+    plan = Array.from({ length: Math.ceil(weeks) + 1 }, (_, i) => ({ day: addDays(d0, Math.min(i, weeks) * 7 | 0), w: Math.min(g.targetWeight, w0 * Math.pow(1 + g.rate / 100, Math.min(i, weeks))) }));
+  }
+  const signed = (x) => `${x > 0 ? "+" : ""}${x}`;
+  fill(view, ...head,
+    h("div", { class: "card stack" },
+      h("div", { class: "row" },
+        h("div", {}, h("div", { class: "small muted" }, "Goal"),
+          h("div", { class: "goal-title" }, gain ? (g.targetWeight ? `Reach ${g.targetWeight} kg` : "Gain weight") : "Maintain weight")),
+        h("span", { class: "pill" }, g.status)),
+      h("div", { class: "row", style: "justify-content:flex-start;align-items:baseline;gap:10px" },
+        h("span", { class: "goal-now num", style: "white-space:nowrap" }, `${g.weight}`, h("span", { style: "font-size:0.45em" }, " kg")),
+        h("span", { class: "small muted" }, g.start ? `now, from ${r1(g.start.w)} kg on ${fmtDay(g.start.day, { day: "numeric", month: "short" })}` : "now")),
+      gain && g.targetWeight ? weightBar(g, 10) : null,
+      gain ? h("div", {}, eta ? ["Expected around ", h("b", {}, fmtDay(eta, { day: "numeric", month: "long", year: "numeric" })), " at your planned pace."]
+        : g.targetWeight ? "" : "Set a target weight in Settings to get a date.") : null),
+    h("div", { class: "stats two" },
+      h("div", { class: "stat num" }, h("span", {}, "Weight (trend)"), h("b", {}, `${g.weight} kg`)),
+      gain ? h("div", { class: "stat num" }, h("span", {}, "Target weight"), h("b", {}, g.targetWeight ? `${g.targetWeight} kg` : "–"))
+        : h("div", { class: "stat num" }, h("span", {}, "Body fat"), h("b", {}, g.bf != null ? `${g.bf}%` : "–")),
+      h("div", { class: "stat num" }, h("span", {}, "Pace"), h("b", {}, g.pace != null ? `${signed(g.pace)} kg/wk` : "–"),
+        h("span", {}, gain ? `plan +${g.plannedPace.toFixed(2)}` : "plan 0")),
+      gain ? h("div", { class: "stat num" }, h("span", {}, "Body fat"), h("b", {}, g.bf != null ? `${g.bf}%` : "–"), h("span", {}, g.bf != null ? "estimated" : "add a tape"))
+        : h("div", { class: "stat num" }, h("span", {}, "Lean mass"), h("b", {}, g.lean != null ? `${r1(g.lean)} kg` : "–"))),
+    weights.length >= 2 ? h("div", { class: "card" },
+      h("div", { class: "row small" }, h("b", {}, plan ? "Weight vs plan" : "Weight"), h("span", { class: "muted" }, plan ? "line you · dashed plan" : "line 7-day average")),
+      weightChart(weights, { plan })) : null,
+    weekCard,
+    h("button", { class: "btn secondary", onclick: () => { state.tab = "settings"; render(); } }, "Edit goal and pace"),
+    h("div", { class: "small muted" }, gain
+      ? "Some fat comes with any gain. Strength training and enough protein decide how much of it is muscle; a much faster gain than planned is mostly fat."
+      : "Calories are set at your burn. The weight trend corrects them if you drift up or down."));
+}
+
 async function renderProgress(view) {
   const seg = state.progressTab || "goal";
   const segBtn = (key, lbl) => h("button", { role: "tab", "aria-selected": String(seg === key), class: seg === key ? "on" : null,
@@ -2137,21 +2231,6 @@ async function renderProgress(view) {
       sb.from("daily_summary").select("*").gte("day", weekStart(t)).lte("day", t).then(must),
       sb.from("food_logs").select("eaten_on, meal").eq("status", "eaten").gte("eaten_on", weekStart(t)).lte("eaten_on", t).then(must),
     ]);
-    if (g.bf == null) {
-      fill(view, ...head, h("div", { class: "card" }, h("h3", {}, `Goal: ${g.target}% body fat`),
-        h("p", {}, "Add waist and neck measurements to a weigh-in and the goal tracking starts here."),
-        h("button", { class: "btn", onclick: openWeighIn }, "Weigh-in")));
-      return;
-    }
-    const weights = metrics.map((m) => ({ day: m.measured_on, w: Number(m.weight_kg) }));
-    // Planned path: from the first weigh-in, losing the planned % each week, to goal weight
-    let plan = null, marks = [];
-    if (weights.length && g.goalWeight) {
-      const w0 = weights[0].w, d0 = weights[0].day;
-      const weeks = Math.log(w0 / g.goalWeight) / -Math.log(1 - g.rate / 100);
-      plan = Array.from({ length: Math.ceil(weeks) + 1 }, (_, i) => ({ day: addDays(d0, Math.min(i, weeks) * 7 | 0), w: Math.max(g.goalWeight, w0 * Math.pow(1 - g.rate / 100, Math.min(i, weeks))) }));
-      marks = (g.milestones || []).map((m) => ({ day: m.date, w: m.weight, label: `${m.pct}%` }));
-    }
     // This week, Monday to Sunday; days still to come show as empty rings
     const wk0 = weekStart(t);
     const days7 = Array.from({ length: 7 }, (_, i) => addDays(wk0, i));
@@ -2178,6 +2257,30 @@ async function renderProgress(view) {
     };
     const trainGoal = Number(state.profile?.training_days_goal ?? 5);
     const meals = (d) => new Set(weekFood.filter((f) => f.eaten_on === d).map((f) => f.meal));
+    const weekCard = h("div", { class: "card stack" },
+        h("div", { class: "row" }, h("h3", {}, "This week"),
+          h("span", { class: "small muted" }, `${fmtDay(wk0, { day: "numeric", month: "short" })} – ${fmtDay(addDays(wk0, 6), { day: "numeric", month: "short" })}`)),
+        habit("Trained", (d) => !!byDay.get(d)?.workouts, "var(--carbs)", trainGoal),
+        // within 10% of the day's protein target counts as a hit
+        habit("Protein target hit", (d) => { const r = byDay.get(d); return r?.target_protein_g && r.food_entries ? Number(r.protein_g) >= 0.9 * r.target_protein_g : null; }, "var(--protein)"),
+        habit("Slept 7 h or more", (d) => { const r = byDay.get(d); return r?.sleep_min != null ? r.sleep_min >= 420 : null; }, "var(--muted)"),
+        habit("Breakfast, lunch and dinner logged", (d) => { const m = meals(d); return m.has("breakfast") && m.has("lunch") && m.has("dinner"); }, "var(--accent)"));
+    const weights = metrics.map((m) => ({ day: m.measured_on, w: Number(m.weight_kg) }));
+    if (g.mode !== "lose") { renderWeightGoal(view, head, g, weights, weekCard); return; }
+    if (g.bf == null) {
+      fill(view, ...head, h("div", { class: "card" }, h("h3", {}, `Goal: ${g.target}% body fat`),
+        h("p", {}, "Add waist and neck measurements to a weigh-in and the goal tracking starts here."),
+        h("button", { class: "btn", onclick: openWeighIn }, "Weigh-in")));
+      return;
+    }
+    // Planned path: from the first weigh-in, losing the planned % each week, to goal weight
+    let plan = null, marks = [];
+    if (weights.length && g.goalWeight) {
+      const w0 = weights[0].w, d0 = weights[0].day;
+      const weeks = Math.log(w0 / g.goalWeight) / -Math.log(1 - g.rate / 100);
+      plan = Array.from({ length: Math.ceil(weeks) + 1 }, (_, i) => ({ day: addDays(d0, Math.min(i, weeks) * 7 | 0), w: Math.max(g.goalWeight, w0 * Math.pow(1 - g.rate / 100, Math.min(i, weeks))) }));
+      marks = (g.milestones || []).map((m) => ({ day: m.date, w: m.weight, label: `${m.pct}%` }));
+    }
     const leanDelta = g.startLean ? g.lean - g.startLean : null;
     const tapeOn = g.plan.detail.body_fat_tape_on;
     const tapeDay = tapeOn ? fmtDay(tapeOn, { day: "numeric", month: "short" }) : null;
@@ -2205,14 +2308,7 @@ async function renderProgress(view) {
         ...g.milestones.map((m) => h("div", { class: "list-row" },
           h("span", {}, h("b", {}, `${m.pct}%`), ` · ${r1(m.weight)} kg`),
           h("span", { class: "muted" }, `around ${fmtDay(m.date, { day: "numeric", month: "short" })}`)))) : null,
-      h("div", { class: "card stack" },
-        h("div", { class: "row" }, h("h3", {}, "This week"),
-          h("span", { class: "small muted" }, `${fmtDay(wk0, { day: "numeric", month: "short" })} – ${fmtDay(addDays(wk0, 6), { day: "numeric", month: "short" })}`)),
-        habit("Trained", (d) => !!byDay.get(d)?.workouts, "var(--carbs)", trainGoal),
-        // within 10% of the day's protein target counts as a hit
-        habit("Protein target hit", (d) => { const r = byDay.get(d); return r?.target_protein_g && r.food_entries ? Number(r.protein_g) >= 0.9 * r.target_protein_g : null; }, "var(--protein)"),
-        habit("Slept 7 h or more", (d) => { const r = byDay.get(d); return r?.sleep_min != null ? r.sleep_min >= 420 : null; }, "var(--muted)"),
-        habit("Breakfast, lunch and dinner logged", (d) => { const m = meals(d); return m.has("breakfast") && m.has("lunch") && m.has("dinner"); }, "var(--accent)")),
+      weekCard,
       h("button", { class: "btn secondary", onclick: () => { state.tab = "settings"; render(); } }, "Edit goal and pace"),
       h("div", { class: "small muted" }, `${tapeDay ? `Body fat since your last tape (${tapeDay}) is estimated from your weight. A new tape corrects it. ` : ""}Dates assume the weight you lose is fat and lean mass holds; real progress usually runs a little slower.`));
     return;
@@ -2414,8 +2510,11 @@ async function renderSettings(view) {
     sex: p.sex || "male",
     birth_date: p.birth_date || "",
     height_cm: p.height_cm ?? "",
-    target_bf_pct: p.target_bf_pct ?? 10,
+    goal: p.goal || "lose",
+    target_bf_pct: p.target_bf_pct ?? (p.sex === "female" ? 22 : 10),
     loss_rate_pct: p.loss_rate_pct ?? 0.5,
+    target_weight_kg: p.target_weight_kg ?? "",
+    gain_rate_pct: p.gain_rate_pct ?? 0.25,
     protein_g_per_kg: p.protein_g_per_kg ?? 2.0,
     fat_g_per_kg: p.fat_g_per_kg ?? 0.8,
     activity_factor: p.activity_factor ?? 1.35,
@@ -2424,13 +2523,35 @@ async function renderSettings(view) {
     workout_eat_back_pct: p.workout_eat_back_pct ?? 25,
     training_days_goal: p.training_days_goal ?? 5,
   };
+  const inputs = {};
   const field = (key, label, type = "number") =>
-    h("div", {}, h("label", {}, label), h("input", {
+    h("div", {}, h("label", {}, label), inputs[key] = h("input", {
       type, inputmode: type === "number" ? "decimal" : null, step: "any", value: v[key],
       oninput: (e) => (v[key] = e.target.value),
     }));
-  const sex = h("select", { value: v.sex, onchange: (e) => (v.sex = e.target.value) },
-    h("option", { value: "male" }, "Male"), h("option", { value: "female" }, "Female"));
+  const FEMALE_MIN_BF = 18; // the database refuses lower: essential fat for women is about 10-13%
+  const sex = h("select", { value: v.sex, onchange: (e) => {
+    v.sex = e.target.value;
+    // A man's default 10% is below a safe goal for a woman
+    if (v.sex === "female" && Number(v.target_bf_pct) < FEMALE_MIN_BF) {
+      v.target_bf_pct = 22;
+      if (inputs.target_bf_pct) inputs.target_bf_pct.value = 22;
+      toast(`Goal body fat set to 22%. The lowest goal for a woman is ${FEMALE_MIN_BF}%.`);
+    }
+  } }, h("option", { value: "male" }, "Male"), h("option", { value: "female" }, "Female"));
+  // Goal fields change with the goal
+  const goalBox = h("div", { class: "stack" });
+  const drawGoal = () => fill(goalBox,
+    v.goal === "lose" ? [
+      h("div", { class: "grid-2" }, field("target_bf_pct", "Goal body fat %"), field("loss_rate_pct", "Pace: % of weight / week")),
+      h("div", { class: "small muted" }, `0.5% a week is gentle on muscle; 1.0% is the fastest allowed.${v.sex === "female" ? ` Lowest goal for a woman: ${FEMALE_MIN_BF}%.` : ""}`)]
+    : v.goal === "gain" ? [
+      h("div", { class: "grid-2" }, field("target_weight_kg", "Target weight kg"), field("gain_rate_pct", "Pace: % of weight / week")),
+      h("div", { class: "small muted" }, "0.25% a week is a lean gain; 0.5% is the fastest allowed. Faster than that is mostly fat. Pair it with strength training.")]
+    : h("div", { class: "small muted" }, "Calories are set at your burn, with protein kept high. The weight trend corrects them if you drift."));
+  const goalSel = h("select", { value: v.goal, onchange: (e) => { v.goal = e.target.value; drawGoal(); } },
+    h("option", { value: "lose" }, "Lose fat"), h("option", { value: "maintain" }, "Maintain"), h("option", { value: "gain" }, "Gain weight (build)"));
+  drawGoal();
   const save = h("button", { class: "btn" }, "Save profile");
   save.addEventListener("click", () => busy(save, async () => {
     if (!v.birth_date || !numOrNull(v.height_cm)) throw new Error("Birth date and height are needed.");
@@ -2439,9 +2560,16 @@ async function renderSettings(view) {
     if (!(eb >= 0 && eb <= 100)) throw new Error("Workouts eaten back: use 0 to 100%.");
     const tg = Number(v.training_days_goal);
     if (!(Number.isInteger(tg) && tg >= 1 && tg <= 7)) throw new Error("Training days a week: use 1 to 7.");
+    const bfGoal = Number(v.target_bf_pct), lossRate = Number(v.loss_rate_pct), gainRate = Number(v.gain_rate_pct);
+    const targetW = numOrNull(v.target_weight_kg);
+    if (v.sex === "female" && bfGoal < FEMALE_MIN_BF) throw new Error(`Goal body fat: ${FEMALE_MIN_BF}% is the lowest goal for a woman.`);
+    if (v.goal === "lose" && !(lossRate >= 0.25 && lossRate <= 1)) throw new Error("Pace: use 0.25 to 1.0% a week.");
+    if (v.goal === "gain" && !(gainRate >= 0.1 && gainRate <= 0.5)) throw new Error("Pace: use 0.1 to 0.5% a week.");
+    if (targetW !== null && !(targetW >= 30 && targetW <= 250)) throw new Error("Target weight: use 30 to 250 kg.");
     const row = {
       sex: v.sex, birth_date: v.birth_date, height_cm: Number(v.height_cm),
-      target_bf_pct: Number(v.target_bf_pct), loss_rate_pct: Number(v.loss_rate_pct),
+      goal: v.goal, target_bf_pct: bfGoal, loss_rate_pct: lossRate,
+      gain_rate_pct: gainRate, target_weight_kg: targetW,
       protein_g_per_kg: Number(v.protein_g_per_kg), fat_g_per_kg: Number(v.fat_g_per_kg),
       activity_factor: Number(v.activity_factor), max_hr: numOrNull(v.max_hr),
       workout_kcal_scale: kp / 100, workout_eat_back_pct: eb, training_days_goal: tg,
@@ -2493,6 +2621,16 @@ async function renderSettings(view) {
     const a = h("a", { href: URL.createObjectURL(blob), download: `tenth-backup-${today()}.json` });
     document.body.append(a); a.click(); a.remove();
   }));
+  // Password: the first one is set in the Supabase dashboard; this lets each person choose their own
+  const newPass = h("input", { type: "password", autocomplete: "new-password", placeholder: "New password (8+ characters)" });
+  const passBtn = h("button", { class: "btn secondary" }, "Change password");
+  passBtn.addEventListener("click", () => busy(passBtn, async () => {
+    if (newPass.value.length < 8) throw new Error("Use at least 8 characters.");
+    const { error } = await sb.auth.updateUser({ password: newPass.value });
+    if (error) throw error;
+    newPass.value = "";
+    toast("Password changed");
+  }));
   const installBtn = state.installPrompt
     ? h("button", { class: "btn secondary", onclick: async () => { state.installPrompt.prompt(); state.installPrompt = null; render(); } }, "Install app on this phone")
     : null;
@@ -2503,8 +2641,8 @@ async function renderSettings(view) {
     h("div", { class: "card" },
       h("h3", {}, "Goal and profile"),
       !state.profile ? h("div", { class: "warn" }, "Fill this in first; the plan needs it.") : null,
-      h("div", { class: "grid-2" }, field("target_bf_pct", "Goal body fat %"), field("loss_rate_pct", "Pace: % of weight / week")),
-      h("div", { class: "small muted" }, "0.5% a week is gentle on muscle; 1.0% is the fastest allowed."),
+      h("div", {}, h("label", {}, "Goal"), goalSel),
+      goalBox,
       h("div", { class: "grid-2" }, h("div", {}, h("label", {}, "Sex"), sex), field("birth_date", "Birth date", "date")),
       h("div", { class: "grid-2" }, field("height_cm", "Height cm"), field("max_hr", "Max heart rate (observed)")),
       h("div", { class: "grid-3" }, field("protein_g_per_kg", "Protein g/kg"), field("fat_g_per_kg", "Fat g/kg"), field("activity_factor", "Daily movement")),
@@ -2526,6 +2664,8 @@ async function renderSettings(view) {
       installBtn,
       !installBtn ? h("div", { class: "small muted" }, "To install: Chrome menu ⋮ → Add to Home screen. Installed, it appears in the Android share sheet for Mi Fitness images.") : null,
       exportBtn,
+      state.session?.user?.email ? h("div", { class: "small muted" }, `Signed in as ${state.session.user.email}`) : null,
+      newPass, passBtn,
       h("button", { class: "btn danger", onclick: async () => { await sb.auth.signOut(); } }, "Sign out")),
   );
 }
@@ -2658,6 +2798,8 @@ sb.auth.onAuthStateChange(async (event, session) => {
     }, 0);
   } else if (!session) {
     state.profile = null;
+    state.goal = null;
+    state.autoTarget = {};
     render();
   }
 });

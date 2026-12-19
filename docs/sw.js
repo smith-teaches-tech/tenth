@@ -1,7 +1,7 @@
 // Service worker: makes the app installable, keeps the shell available offline,
 // and receives images shared from other apps (Mi Fitness, Gallery) via the Android share sheet.
 
-const CACHE = "tenth-shell-v15";
+const CACHE = "tenth-shell-v16";
 const SHARED = "tenth-shared";
 const SHELL = [
   "./",

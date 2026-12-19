@@ -1,5 +1,6 @@
 // Edge Function: plan
-// Works out tomorrow's calories and macros, and the timeline to target body fat.
+// Works out tomorrow's calories and macros, and the timeline to the goal (target body fat when losing,
+// target weight when gaining).
 // Pure arithmetic, no AI. Reads your data, writes one row to daily_targets (unless save is false).
 //
 // How the numbers are made:
@@ -17,6 +18,9 @@
 //    burn in step 2 subtracts the same part, so once it takes over the weight trend sets the average and the
 //    percentage only decides how much training days get over rest days.
 //    Deficit comes from the loss rate in your profile (default 0.5% of bodyweight a week; 0.25 to 1.0 allowed).
+//    Goal (profile.goal): 'lose' uses that deficit; 'maintain' eats at burn; 'gain' adds a surplus from
+//    gain_rate_pct (default 0.25% of bodyweight a week; 0.10 to 0.50 allowed), capped at 15% of the day's burn,
+//    until target_weight_kg. deficit_kcal is stored negative for a surplus.
 // 5. Protein and fat are set per kg of bodyweight; carbs fill the rest.
 // 6. Lean mass is fixed by your last 3 body fat readings: each reading's weight that day x (1 - body fat), averaged to
 //    smooth tape-measure noise. Between readings, current body fat = (weight - lean mass) / weight, so weight you lose
@@ -47,6 +51,9 @@ export type Profile = {
   height_cm: number;
   target_bf_pct: number;
   loss_rate_pct: number;
+  goal?: "lose" | "maintain" | "gain"; // default lose
+  gain_rate_pct?: number;              // % of bodyweight gained per week (gain only, default 0.25)
+  target_weight_kg?: number | null;    // gain only
   protein_g_per_kg: number;
   fat_g_per_kg: number;
   activity_factor: number;
@@ -177,6 +184,14 @@ export function timeline(weight: number, leanKg: number, targetPct: number, rate
   };
 }
 
+/** Weeks to go from current weight up to target weight, gaining ratePct of CURRENT weight each week. */
+export function gainTimeline(weight: number, targetKg: number, ratePct: number, from: string) {
+  const toGain = targetKg - weight;
+  if (toGain <= 0) return { goal_weight_kg: targetKg, kg_to_gain: 0, weeks: 0, eta: from };
+  const weeks = Math.log(targetKg / weight) / Math.log(1 + ratePct / 100);
+  return { goal_weight_kg: targetKg, kg_to_gain: toGain, weeks, eta: addDays(from, Math.ceil(weeks * 7)) };
+}
+
 export type BfReading = { day: string; w: number; bf: number }; // one body fat reading and that day's weight
 
 /** Average lean mass across body fat readings, each worked out at the weight on the day it was taken. */
@@ -253,25 +268,52 @@ export function makePlan(inp: PlanInput) {
     notes.push(`Steps count toward the plan after 7 days of step logs (now ${stepDays.length}).`);
   }
 
-  // Deficit from the chosen loss rate, unless the target is already reached
-  let tl = null as ReturnType<typeof timeline> | null;
-  let deficit = (weight * p.loss_rate_pct) / 100 * KCAL_PER_KG / 7;
+  const goal = p.goal ?? "lose";
   const leanKg = leanFromReadings(inp.bfReadings);
   const bfPct = leanKg === null ? null : Math.max(0, Math.round((1 - leanKg / weight) * 1000) / 10);
-  if (leanKg !== null) {
-    tl = timeline(weight, leanKg, p.target_bf_pct, p.loss_rate_pct, inp.today);
-    if (tl.kg_to_lose <= 0) {
-      deficit = 0;
-      notes.push("At or below target body fat: eating at maintenance.");
-    }
-  } else {
-    notes.push("Add waist and neck measurements to a weigh-in to get a body fat timeline.");
-  }
-  // Never cut more than a quarter of the day's burn
   const dayBurn = neat + exerciseEaten + stepsAdjust;
-  if (deficit > dayBurn * 0.25) {
-    deficit = dayBurn * 0.25;
-    notes.push("Deficit capped at 25% of the day's burn.");
+  // deficit > 0 eats below burn (lose); deficit < 0 eats above it (gain)
+  let deficit = 0;
+  let tl = null as ReturnType<typeof timeline> | null;
+  let gtl = null as ReturnType<typeof gainTimeline> | null;
+
+  if (goal === "lose") {
+    // Deficit from the chosen loss rate, unless the target is already reached
+    deficit = (weight * p.loss_rate_pct) / 100 * KCAL_PER_KG / 7;
+    if (leanKg !== null) {
+      tl = timeline(weight, leanKg, p.target_bf_pct, p.loss_rate_pct, inp.today);
+      if (tl.kg_to_lose <= 0) {
+        deficit = 0;
+        notes.push("At or below target body fat: eating at maintenance.");
+      }
+    } else {
+      notes.push("Add waist and neck measurements to a weigh-in to get a body fat timeline.");
+    }
+    // Never cut more than a quarter of the day's burn
+    if (deficit > dayBurn * 0.25) {
+      deficit = dayBurn * 0.25;
+      notes.push("Deficit capped at 25% of the day's burn.");
+    }
+  } else if (goal === "gain") {
+    const rate = p.gain_rate_pct ?? 0.25;
+    let surplus = (weight * rate) / 100 * KCAL_PER_KG / 7;
+    if (p.target_weight_kg) {
+      gtl = gainTimeline(weight, p.target_weight_kg, rate, inp.today);
+      if (gtl.kg_to_gain <= 0) {
+        surplus = 0;
+        notes.push("At or above target weight: eating at maintenance.");
+      }
+    } else {
+      notes.push("Set a target weight in Settings to get a date for your goal.");
+    }
+    // A bigger surplus mostly adds fat, not muscle
+    if (surplus > dayBurn * 0.15) {
+      surplus = dayBurn * 0.15;
+      notes.push("Surplus capped at 15% of the day's burn.");
+    }
+    deficit = surplus > 0 ? -surplus : 0;
+  } else {
+    notes.push("Goal is to maintain: eating at your burn.");
   }
 
   // Calories, with a floor
@@ -324,7 +366,17 @@ export function makePlan(inp: PlanInput) {
       lean_kg_used: leanKg === null ? null : Math.round(leanKg * 100) / 100,
       body_fat_tape_on: inp.bfReadings[0]?.day ?? null,
     },
-    timeline: tl && {
+    goal,
+    timeline: gtl ? {
+      goal: "gain",
+      lean_kg: leanKg === null ? null : Math.round(leanKg * 10) / 10,
+      goal_weight_kg: Math.round(gtl.goal_weight_kg * 10) / 10,
+      kg_to_gain: Math.round(gtl.kg_to_gain * 10) / 10,
+      weeks: Math.round(gtl.weeks * 10) / 10,
+      eta: gtl.eta,
+      assumes: "Steady gain at your chosen pace. Expect some fat with the muscle; strength training decides how much is muscle.",
+    } : tl && {
+      goal: "lose",
       lean_kg: Math.round(tl.lean_kg * 10) / 10,
       goal_weight_kg: Math.round(tl.goal_weight_kg * 10) / 10,
       kg_to_lose: Math.round(tl.kg_to_lose * 10) / 10,
@@ -405,6 +457,9 @@ Deno.serve(async (req) => {
       height_cm: Number(prof.data.height_cm),
       target_bf_pct: Number(prof.data.target_bf_pct),
       loss_rate_pct: Number(prof.data.loss_rate_pct),
+      goal: prof.data.goal ?? "lose",
+      gain_rate_pct: prof.data.gain_rate_pct == null ? undefined : Number(prof.data.gain_rate_pct),
+      target_weight_kg: prof.data.target_weight_kg == null ? null : Number(prof.data.target_weight_kg),
       protein_g_per_kg: Number(prof.data.protein_g_per_kg),
       fat_g_per_kg: Number(prof.data.fat_g_per_kg),
       activity_factor: Number(prof.data.activity_factor),

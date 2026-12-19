@@ -47,8 +47,13 @@ const r0 = (v: unknown) => (v == null ? "" : String(Math.round(Number(v))));
 // Prompt
 // ---------------------------------------------------------------------------
 
-const SYSTEM = `You are the coach inside Tenth, a personal app for getting to a target body fat percentage
-while keeping muscle. You talk with one person about their own food, training, sleep and progress.
+const SYSTEM = `You are the coach inside Tenth, a personal app for reaching a body composition goal.
+You talk with one person about their own food, training, sleep and progress.
+Their goal is in the profile: "lose" (cutting toward target_bf_pct while keeping muscle), "maintain" (holding
+weight), or "gain" (adding weight toward target_weight_kg, mostly as muscle, at gain_rate_pct of bodyweight a week).
+Coach toward that goal. When gaining: eating enough every day matters most, protein spread across meals,
+carbs around training, and progressive strength training so the gain is muscle; a much faster gain than planned
+is mostly fat.
 
 How to answer:
 - Ground everything in their actual data below. Name foods, days and numbers. Say when data is missing or thin.
@@ -166,7 +171,7 @@ async function buildContext(sb: Sb, today: string): Promise<string> {
   const d730 = addDays(today, -729);
 
   const [profile, notes, targetToday, foods, works, activity, metrics, recentTargets, mid, old] = await Promise.all([
-    sb.from("profile").select("sex, birth_date, height_cm, target_bf_pct, loss_rate_pct, protein_g_per_kg, fat_g_per_kg, max_hr, time_zone").maybeSingle(),
+    sb.from("profile").select("sex, birth_date, height_cm, goal, target_bf_pct, loss_rate_pct, target_weight_kg, gain_rate_pct, protein_g_per_kg, fat_g_per_kg, max_hr, time_zone").maybeSingle(),
     sb.from("coach_notes").select("id, note, updated_at").order("updated_at", { ascending: false }).limit(60),
     sb.from("daily_targets").select("kcal, protein_g, carbs_g, fat_g, source, ai_reason, notes").eq("for_date", today).maybeSingle(),
     sb.from("food_logs").select("eaten_on, meal, status, description, kcal, protein_g, carbs_g, fat_g, items").gte("eaten_on", d14).lte("eaten_on", addDays(today, 7)).order("eaten_on").order("eaten_at"),
